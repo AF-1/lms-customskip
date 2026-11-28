@@ -38,15 +38,12 @@ my $log = Slim::Utils::Log->addLogCategory({
 });
 
 my $htmlTemplate = 'plugins/CustomSkip3/customskip_list.html';
-my $filterTypes;
+my ($filterTypes, $unclassifiedFilterTypes, $dplEnabled);
 my $filters = {};
-my %currentFilter = ();
-my %currentSecondaryFilter = ();
-my %filterPlugins = ();
-my $unclassifiedFilterTypes;
-my $dplEnabled;
+my (%currentFilter, %currentSecondaryFilter, %filterPlugins, %cliRuleIdParams);
 my %searchFilterTypes = map { $_ => 1 } qw(artist notartist composer notcomposer album notalbum genre notgenre playlist notplaylist work);
 my %nonTrackContentTypes = map {$_ => 1} qw(ssp cpl src dir); # content types of non-playable rows in the tracks table
+
 
 sub initPlugin {
 	my $class = shift;
@@ -81,6 +78,7 @@ sub initPlugin {
 	Slim::Control::Request::addDispatch(['customskip', 'clearfilter'], [1, 0, 0, \&clearCLIFilter]);
 	Slim::Control::Request::addDispatch(['customskip', 'clearsecondaryfilter'], [1, 0, 0, \&clearCLISecondaryFilter]);
 	Slim::Control::Request::addDispatch(['customskip', 'jivecontextmenufilter'], [1, 1, 1, \&createJiveFilterItemFromContextMenu]);
+	Slim::Control::Request::addDispatch(['customskip', 'addfilterrule'], [0, 0, 1, \&addCLIFilterRule]);
 	registerStandardContextMenus();
 }
 
@@ -120,6 +118,17 @@ sub initPrefs {
 
 	$prefs->setValidate({'validator' => 'intlimit', 'low' => 1, 'high' => 15}, 'lookaheadrange');
 	$prefs->setValidate({'validator' => 'intlimit', 'low' => 5, 'high' => 60}, 'lookaheaddelay');
+
+	# filter type => request param holding the object id (context menu types)
+	%cliRuleIdParams = (
+		'track' => 'track_id',
+		'artist' => 'artist_id',
+		'album' => 'album_id',
+		'genre' => 'genre_id',
+		'playlist' => 'playlist_id',
+		'work' => 'work_id',
+		'year' => 'year',
+	);
 }
 
 
@@ -171,7 +180,7 @@ sub initFilterTypes {
 						'id' => 'customskippercentage',
 						'type' => 'singlelist',
 						'name' => string("PLUGIN_CUSTOMSKIP3_LANGSTRINGS_SKIPPERCENTAGE"),
-						'data' => '100=100%,75=75%,50=50%,25=25%,0=0% ('.string("PLUGIN_CUSTOMSKIP3_LANGSTRINGS_REMOVE").')',
+						'data' => '100=100%,75=75%,50=50%,25=25%',
 						'value' => 100
 					);
 					push @allparameters, \%percentageParameter;
@@ -592,9 +601,9 @@ sub objectInfoHandler {
 			$objectType = 'work';
 			$objectID = $workID;
 
-			my $queryresult = Slim::Control::Request::executeRequest(undef, ['works', 0, 1, 'work_id:'.$workID]);
-			my $worksLoop = $queryresult->getResult('works_loop');
-			$objectName = $worksLoop->[0]->{work};
+			my $workObj = Slim::Schema->find('Work', $workID);
+			return undef if !$workObj;
+			$objectName = $workObj->titlesearch;
 		}
 
 	} elsif ($objectType eq 'year') {
@@ -644,7 +653,7 @@ sub objectInfoHandler {
 		return {
 			type => 'redirect',
 			jive => $jive,
-			name => string('PLUGIN_CUSTOMSKIP3'),
+			name => string('PLUGIN_CUSTOMSKIP3_CONTEXTMENU_'.uc($objectType)),
 			favorites => 0,
 			web => {
 				url => $returnURL,
@@ -742,7 +751,11 @@ sub createJiveFilterItemFromContextMenu {
 	} else {
 
 		initFilters();
-		my $filter = getCurrentFilter($client);
+		my $filter = getCurrentFilter($client) || $filters->{'defaultfilterset.cs.xml'};
+		if (!$filter) {
+			displayErrorMessage($client, 'No primary filter set found');
+			return;
+		}
 		my $browseDir = $prefs->get('customskipfolderpath');
 
 		if (!defined $browseDir || !-d $browseDir) {
@@ -773,6 +786,15 @@ sub createJiveFilterItemFromContextMenu {
 					} else {
 						$pValue = $params->{'customskip_parameter_'.$i};
 					}
+					if ($p->{'id'} eq 'url') {
+						# store the track url, not the library id
+						my $trackObj = objectForId('track', $pValue);
+						if (!$trackObj) {
+							displayErrorMessage($client, 'Track not found');
+							return;
+						}
+						$pValue = $trackObj->url;
+					}
 					my %savedParameter = (
 						'id' => $p->{'id'},
 						'value' => [$pValue]
@@ -798,6 +820,12 @@ sub createJiveFilterItemFromContextMenu {
 			return;
 		}
 		initFilters();
+
+		$request->addResult('window', {text => string('PLUGIN_CUSTOMSKIP3')});
+		$request->addResultLoop('item_loop', 0, 'text', string('PLUGIN_CUSTOMSKIP3_FILTERRULE_ADDED', $filter->{'name'}));
+		$request->addResult('offset', 0);
+		$request->addResult('count', 1);
+		$request->setStatusDone();
 	}
 }
 
@@ -1217,6 +1245,138 @@ sub executePlayListFilter {
 		}
 	}
 	return 1;
+}
+
+sub addCLIFilterRule {
+	my $request = shift;
+	my $client = $request->client();
+
+	if ($request->isNotCommand([['customskip'],['addfilterrule']])) {
+		$log->warn('Incorrect command');
+		$request->setStatusBadDispatch();
+		return;
+	}
+
+	initFilters();
+
+	my $typeId = $request->getParam('filtertype');
+	if (!defined $typeId || !$cliRuleIdParams{$typeId} || !$filterTypes->{$typeId}) {
+		$log->warn('Missing or unsupported filtertype');
+		$request->setStatusBadParams();
+		return;
+	}
+
+	my $filterId = $request->getParam('filter');
+	if (!defined $filterId || $filterId eq '') {
+		my $currentFilter = defined $client ? getCurrentFilter($client) : undef;
+		$filterId = $currentFilter ? $currentFilter->{'id'} : 'defaultfilterset.cs.xml';
+	}
+	my $filter = $filters->{$filterId};
+	my $browseDir = $prefs->get('customskipfolderpath');
+	if (!$filter || !defined $browseDir || !-d $browseDir) {
+		$log->warn("Unknown filter set '$filterId' or no custom skip directory");
+		$request->setStatusBadParams();
+		return;
+	}
+
+	my $percentage = $request->getParam('percentage');
+	$percentage = 100 if !defined $percentage || $percentage eq '';
+	my $validFor = $request->getParam('validfor');
+	$validFor = 0 if !defined $validFor || $validFor eq '';
+	if ($percentage !~ /^\d+$/ || $percentage < 1 || $percentage > 100 || $validFor !~ /^\d+$/) {
+		$log->warn('Invalid percentage or validfor');
+		$request->setStatusBadParams();
+		return;
+	}
+	my $validUntil = $validFor > 0 ? int(time() + $validFor) : 0;
+
+	my $values = getCLIRuleValues($typeId, $request);
+	if (!$values) {
+		my $idParam = $cliRuleIdParams{$typeId};
+		my $given = $request->getParam($idParam);
+		my $message = "Could not resolve $typeId: $idParam = ".(defined $given ? $given : 'missing');
+		$log->warn($message);
+		$request->addResult('error', $message);
+		$request->setStatusDone();
+		return;
+	}
+
+	my @parametersToSave = ();
+	foreach my $p (@{$filterTypes->{$typeId}->{'customskipparameters'}}) {
+		my $value;
+		if ($p->{'id'} eq 'customskippercentage') {
+			$value = $percentage;
+		} elsif ($p->{'id'} eq 'customskipvalidtime') {
+			$value = $validUntil;
+		} else {
+			$value = $values->{$p->{'id'}};
+		}
+		next if !defined $value;
+		push @parametersToSave, {'id' => $p->{'id'}, 'value' => [$value]};
+	}
+
+	my $filterItems = $filter->{'filter'};
+	push @{$filterItems}, {'id' => $typeId, 'parameter' => \@parametersToSave};
+	$filter->{'filter'} = $filterItems;
+	my $ruleCount = scalar @{$filterItems};
+
+	my $error = saveFilter(catfile($browseDir, $filterId), $filter);
+	# reload to drop the in-memory change if saving failed
+	initFilters();
+	if (defined $error) {
+		$log->error($error);
+		$request->setStatusBadParams();
+		return;
+	}
+
+	$request->addResult('filter', $filterId);
+	$request->addResult('filtertype', $typeId);
+	$request->addResult('rulecount', $ruleCount);
+	$request->setStatusDone();
+}
+
+sub getCLIRuleValues {
+	my ($typeId, $request) = @_;
+
+	my $id = $request->getParam($cliRuleIdParams{$typeId});
+	return undef if !defined $id || $id !~ /^\d+$/;
+
+	if ($typeId eq 'year') {
+		return $id > 0 ? {'year' => $id} : undef;
+	}
+
+	if ($typeId eq 'track') {
+		my $track = objectForId('track', $id);
+		return undef if !$track;
+		# same restriction as in the context menu
+		return undef if Slim::Music::Info::isRemoteURL($track->url) && !defined $track->extid;
+		return {'url' => $track->url};
+	}
+
+	if ($typeId eq 'work') {
+		my $albumId = $request->getParam('album_id');
+		return undef if !defined $albumId || $albumId !~ /^\d+$/;
+		my $work = Slim::Schema->find('Work', $id);
+		my $album = objectForId('album', $albumId);
+		return undef if !$work || !$album;
+		my $performance = $request->getParam('performance');
+		return {
+			'worktitle' => $work->titlesearch,
+			'albumtitle' => $album->titlesearch,
+			'performance' => (defined $performance && $performance ne '') ? $performance : 'none',
+		};
+	}
+
+	my $object = objectForId($typeId, $id);
+	return undef if !$object;
+	if ($typeId eq 'artist') {
+		return undef if $object->id == Slim::Schema->variousArtistsObject->id;
+		return {'name' => $object->namesearch};
+	}
+	return {'title' => $object->titlesearch} if $typeId eq 'album';
+	return {'name' => $object->namesearch} if $typeId eq 'genre';
+	return {'name' => $object->titlesearch} if $typeId eq 'playlist';
+	return undef;
 }
 
 
@@ -1951,6 +2111,10 @@ sub addValuesToFilterParameter {
 				$listValue{'value'} = $idName[0];
 			}
 			push @listValues, \%listValue;
+		}
+		# keep legacy 0% selectable if the rule already uses it
+		if ($p->{'id'} eq 'customskippercentage' && defined($currentValues) && defined($currentValues->{0})) {
+			push @listValues, {'id' => 0, 'name' => '0%', 'value' => 0, 'selected' => 1};
 		}
 		if (defined ($currentValues)) {
 			for my $v (@listValues) {
